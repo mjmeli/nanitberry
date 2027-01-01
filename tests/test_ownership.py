@@ -38,6 +38,14 @@ class Ref:
         data, version = self.client.rows.get(self.path, (None, None))
         return types.SimpleNamespace(exists=data is not None, update_time=version,
                                      to_dict=lambda: copy.deepcopy(data))
+    def where(self, *, filter):
+        assert filter == ('multi', '==', True)
+        async def stream():
+            for path, (data, version) in self.client.rows.items():
+                if path.startswith(self.path + '/') and data.get('multi') is True:
+                    yield types.SimpleNamespace(id=path.rsplit('/', 1)[1], update_time=version,
+                                                to_dict=lambda: copy.deepcopy(data))
+        return types.SimpleNamespace(stream=stream)
 
 
 class Database:
@@ -72,7 +80,7 @@ class Database:
                     merged = {} if create else copy.deepcopy(db.rows[path][0])
                     for key, value in data.items():
                         cursor = merged
-                        fields = key.split('.')
+                        fields = [part.strip('`') for part in key.split('.')]
                         for field in fields[:-1]: cursor = cursor.setdefault(field, {})
                         cursor[fields[-1]] = copy.deepcopy(value)
                     db.put(path, merged)
@@ -96,8 +104,15 @@ class OwnershipTests(unittest.TestCase):
         errors.AlreadyExists, errors.FailedPrecondition, errors.NotFound = AlreadyExists, PreconditionFailed, NotFound
         firestore = types.ModuleType('google.cloud.firestore_v1')
         firestore.LastUpdateOption = lambda version: version
+        cloud = types.ModuleType('google.cloud')
+        cloud.firestore = types.SimpleNamespace(FieldFilter=lambda *args: args)
+        field_path = types.ModuleType('google.cloud.firestore_v1.field_path')
+        field_path.FieldPath = lambda prefix, key: types.SimpleNamespace(
+            to_api_repr=lambda: f'{prefix}.`{key}`')
         self.modules = patch.dict(sys.modules, {'google.api_core.exceptions': errors,
-                                               'google.cloud.firestore_v1': firestore})
+                                               'google.cloud': cloud,
+                                               'google.cloud.firestore_v1': firestore,
+                                               'google.cloud.firestore_v1.field_path': field_path})
         self.modules.start()
         self.addCleanup(self.modules.stop)
         self.now = datetime(2026, 10, 3, 8, tzinfo=timezone.utc)
@@ -113,9 +128,12 @@ class OwnershipTests(unittest.TestCase):
             entries = []
             for path, (data, _) in self.db.rows.items():
                 if path.startswith(self.root + '/intervals/'):
-                    entry = types.SimpleNamespace(start=data['start'], duration=data['duration'],
-                                                  document_id=path.split('/')[-1])
-                    if intervals.overlap(intervals.existing_range(entry), (start, end)): entries.append(entry)
+                    records = data['data'].items() if data.get('multi') else [(None, data)]
+                    for entry_id, record in records:
+                        entry = huckleberry_sleep.SleepInterval(
+                            record['start'], record['duration'], path.split('/')[-1], entry_id)
+                        if intervals.overlap(intervals.existing_range(entry), (start, end)):
+                            entries.append(entry)
             return entries
         self.history_patch = patch.object(huckleberry_sleep, "strict_sleep_intervals", history)
         self.history_patch.start()
@@ -256,6 +274,56 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(self.store.data['records'][key]['state'], 'owned')
         self.apply((self.start, self.start + timedelta(minutes=78)))
         self.assertEqual(self.db.rows[path][0]['duration'], 78 * 60)
+
+    def pack(self, key, path):
+        row, _ = self.db.rows.pop(path)
+        row.pop('lastUpdated')
+        container_path = self.root + '/intervals/group'
+        sibling = {'start': row['start'] - 1800, 'duration': 600, 'offset': -240}
+        self.db.put(container_path, {'data': {key: row, 'sibling': sibling}, 'multi': True})
+        return container_path
+
+    def test_moved_entry_reconciles_in_group_and_retries_after_sibling_edit(self):
+        key, path = self.created()
+        container_path = self.pack(key, path)
+        end = self.start + timedelta(minutes=78)
+
+        def edit_sibling():
+            container = copy.deepcopy(self.db.rows[container_path][0])
+            container['data']['sibling']['duration'] = 900
+            self.db.put(container_path, container)
+
+        self.reload()
+        self.db.before_commit = edit_sibling
+        self.apply((self.start, end))
+        self.assertEqual(self.store.data['records'][key]['state'], 'owned')
+        self.assertEqual(self.db.rows[container_path][0]['data'][key]['duration'], 360)
+        self.apply((self.start, end))
+        container = self.db.rows[container_path][0]
+        self.assertEqual(container['data'][key]['duration'], 78 * 60)
+        self.assertEqual(container['data']['sibling']['duration'], 900)
+        self.assertEqual(container['lastUpdated'], self.now.timestamp())
+        self.assertEqual(self.db.rows[self.root][0]['prefs']['lastSleep']['duration'], 78 * 60)
+        self.assertNotIn(path, self.db.rows)
+
+    def test_moved_entry_with_manual_edit_is_left_alone(self):
+        key, path = self.created()
+        container_path = self.pack(key, path)
+        container = copy.deepcopy(self.db.rows[container_path][0])
+        container['data'][key]['userModifiedAt'] = self.now.timestamp()
+        self.db.put(container_path, container)
+        self.apply((self.start, self.start + timedelta(minutes=78)))
+        self.assertEqual(self.store.data['records'][key]['state'], 'released')
+        self.assertEqual(self.db.rows[container_path][0], container)
+
+    def test_moved_entry_cannot_overlap_sibling_in_same_group(self):
+        key, path = self.created()
+        container_path = self.pack(key, path)
+        container = copy.deepcopy(self.db.rows[container_path][0])
+        container['data']['sibling']['start'] = int(self.start.timestamp()) + 1800
+        self.db.put(container_path, container)
+        self.apply((self.start, self.start + timedelta(minutes=78)))
+        self.assertEqual(self.db.rows[container_path][0], container)
 
     def test_extension_cannot_overlap_manual_sleep(self):
         key, path = self.created()

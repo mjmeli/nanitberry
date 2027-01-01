@@ -65,8 +65,7 @@ class SleepOwnership:
             return
         adapter = HuckleberrySleepAdapter(api)
         snapshot = await adapter.read_record(child_uid, key) if row else None
-        if row and (snapshot is None or snapshot.version != row["version"]
-                    or snapshot.payload != row["payload"]):
+        if row and (snapshot is None or not snapshot.matches(row)):
             LOG.warning("Review %s–%s: imported Huckleberry entry was changed or deleted", *span)
             if write:
                 row["state"] = "released"
@@ -76,7 +75,9 @@ class SleepOwnership:
         duration = int(span[1].timestamp()) - start
         # Always re-read history before writing; exclude only the exact owned row.
         current = await huckleberry_sleep.strict_sleep_intervals(api, child_uid, *span)
-        if any(not row or getattr(entry, "document_id", None) != key for entry in current):
+        location = (snapshot.container_id, key) if snapshot and snapshot.container_id is not None else (key, None)
+        if any(not row or (getattr(entry, "document_id", None), getattr(entry, "entry_id", None))
+               != location for entry in current):
             LOG.warning("Skipping %s–%s: overlaps other Huckleberry sleep", *span)
             return
         if row and row["payload"]["start"] == start and row["payload"]["duration"] == duration:
@@ -101,7 +102,7 @@ class SleepOwnership:
             # These errors reject the whole atomic batch; no partial remote writes.
             if row:
                 latest = await adapter.read_record(child_uid, key)
-                if latest is None or latest.version != row["version"]:
+                if latest is None or not latest.matches(row):
                     row["state"] = "released"
                 self.data["records"][key] = row
             else:
