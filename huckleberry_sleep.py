@@ -5,6 +5,7 @@ methods provide the required identity and conditional-write semantics.
 Ownership and conflict policy live in ownership.py; sleep rules live in intervals.py.
 """
 from dataclasses import dataclass, field
+from typing import Optional
 
 
 class SleepWriteConflict(Exception):
@@ -16,6 +17,7 @@ class SleepInterval:
     start: float
     duration: float
     document_id: str
+    entry_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,15 @@ class SleepRecord:
     payload: dict
     version: str
     _update_time: object = field(repr=False)
+    container_id: Optional[str] = None
+
+    def matches(self, row):
+        if self.container_id is None:
+            return self.version == row["version"] and self.payload == row["payload"]
+        # Huckleberry keeps the entry ID when packing it and moves lastUpdated
+        # to the container. Its version can also change when sibling entries do.
+        expected = {key: value for key, value in row["payload"].items() if key != "lastUpdated"}
+        return self.payload == expected
 
 
 class PreparedSleepWrite:
@@ -69,18 +80,30 @@ class HuckleberrySleepAdapter:
             if data:
                 container = FirebaseSleepMultiContainer.model_validate(data)
                 results.extend(SleepInterval(start=entry.start, duration=entry.duration,
-                                             document_id=doc.id) for entry in container.data.values()
+                                             document_id=doc.id, entry_id=entry_id)
+                               for entry_id, entry in container.data.items()
                                if float(entry.start) < end_ts
                                and float(entry.start) + float(entry.duration) > start_ts)
         return results
 
     async def read_record(self, child_uid, document_id):
+        from google.cloud import firestore
+
         client = await self.api._get_firestore_client()
-        ref = client.collection("sleep").document(child_uid).collection("intervals").document(document_id)
-        snapshot = await ref.get()
-        if not snapshot.exists:
-            return None
-        return SleepRecord(snapshot.to_dict(), snapshot.update_time.rfc3339(), snapshot.update_time)
+        collection = client.collection("sleep").document(child_uid).collection("intervals")
+        snapshot = await collection.document(document_id).get()
+        if snapshot.exists:
+            return SleepRecord(snapshot.to_dict(), snapshot.update_time.rfc3339(), snapshot.update_time)
+        match = None
+        packed = collection.where(filter=firestore.FieldFilter("multi", "==", True)).stream()
+        async for container in packed:
+            entry = container.to_dict()["data"].get(document_id)
+            if entry is not None:
+                if match is not None:
+                    return None  # Ambiguous identity. Leave both copies alone.
+                match = SleepRecord(entry, container.update_time.rfc3339(), container.update_time,
+                                    container_id=container.id)
+        return match
 
     async def build_payload(self, start, end, now_ts, previous=None):
         payload = dict(previous) if previous is not None else {
@@ -113,7 +136,15 @@ class HuckleberrySleepAdapter:
                        or (old is not None and all(last.get(k) == old.get(k)
                                                   for k in ("start", "duration", "offset"))))
         batch = client.batch()
-        if previous is not None:
+        if previous is not None and previous.container_id is not None:
+            from google.cloud.firestore_v1.field_path import FieldPath
+
+            container = root.collection("intervals").document(previous.container_id)
+            entry_path = FieldPath("data", document_id).to_api_repr()
+            entry_payload = {key: value for key, value in payload.items() if key != "lastUpdated"}
+            batch.update(container, {entry_path: entry_payload, "lastUpdated": payload["lastUpdated"]},
+                         option=LastUpdateOption(previous._update_time))
+        elif previous is not None:
             batch.update(ref, payload, option=LastUpdateOption(previous._update_time))
         else:
             batch.create(ref, payload)
